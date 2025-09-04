@@ -1,0 +1,367 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>WebGL Capture: 3D + 2D (Transparent or White)</title>
+  <style>
+    html, body { margin: 0; height: 100%; background: #222; }
+    #wrap { display: grid; place-items: center; height: 100%; gap: 12px; }
+    canvas { width: 800px; height: 450px; background: transparent; }
+    .bar { display:flex; gap:8px; }
+    button { padding: 8px 12px; font: 14px/1.2 system-ui, sans-serif; }
+    label { color: #eee; font: 13px system-ui, sans-serif; }
+  </style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="1280" height="720"></canvas>
+  <div class="bar">
+    <button id="start">Start Recording</button>
+    <button id="stop" disabled>Stop</button>
+    <label>
+      <input type="checkbox" id="transparent" checked />
+      Transparent background
+    </label>
+  </div>
+</div>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+
+  // --- WebGL context with alpha and *straight* (non-premultiplied) color ---
+  /** @type {WebGLRenderingContext} */
+  const gl = canvas.getContext('webgl', {
+    alpha: true,
+    premultipliedAlpha: false,
+    antialias: true,
+    preserveDrawingBuffer: true
+  });
+  if (!gl) { alert('WebGL not available'); return; }
+
+  // =========================
+  // Programs
+  // =========================
+
+  // 3D cube (position + color, MVP transform)
+  const vsrc3D = `
+    attribute vec3 a_pos;
+    attribute vec3 a_col;
+    uniform mat4 u_mvp;
+    varying vec3 v_col;
+    void main() {
+      v_col = a_col;
+      gl_Position = u_mvp * vec4(a_pos, 1.0);
+    }
+  `;
+  const fsrc3D = `
+    precision mediump float;
+    varying vec3 v_col;
+    void main() {
+      gl_FragColor = vec4(v_col, 1.0);
+    }
+  `;
+
+  // 2D overlay triangle (pixel-space verts -> NDC, animated color + alpha)
+  const vsrc2D = `
+    attribute vec2 a_pos;
+    uniform vec2 u_res;
+    void main() {
+      vec2 clip = (a_pos / u_res) * 2.0 - 1.0;
+      gl_Position = vec4(clip * vec2(1.0, -1.0), 0.0, 1.0);
+    }
+  `;
+  const fsrc2D = `
+    precision mediump float;
+    uniform float u_time;
+    void main() {
+      float a = 0.6 + 0.4 * abs(sin(u_time));
+      gl_FragColor = vec4(0.15 + abs(sin(u_time))*0.85, 0.6, 1.0, a);
+    }
+  `;
+
+  function compile(type, src) {
+    const s = gl.createShader(type);
+    gl.shaderSource(s, src);
+    gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+      throw new Error(gl.getShaderInfoLog(s) || 'Shader compile error');
+    }
+    return s;
+  }
+  function link(vs, fs) {
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vs));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(p) || 'Link error');
+    }
+    return p;
+  }
+
+  const prog3D = link(vsrc3D, fsrc3D);
+  const a_pos3D = gl.getAttribLocation(prog3D, 'a_pos');
+  const a_col3D = gl.getAttribLocation(prog3D, 'a_col');
+  const u_mvp   = gl.getUniformLocation(prog3D, 'u_mvp');
+
+  const prog2D = link(vsrc2D, fsrc2D);
+  const a_pos2D = gl.getAttribLocation(prog2D, 'a_pos');
+  const u_res   = gl.getUniformLocation(prog2D, 'u_res');
+  const u_time  = gl.getUniformLocation(prog2D, 'u_time');
+
+  // =========================
+  // Geometry
+  // =========================
+
+  // --- 3D cube: interleaved position (x,y,z) + color (r,g,b) ---
+  const cubeVerts = new Float32Array([
+    //  x,   y,   z,   r,   g,   b
+    -1, -1,  1,  1,   0,   0,   // 0
+     1, -1,  1,  0,   1,   0,   // 1
+     1,  1,  1,  0,   0,   1,   // 2
+    -1,  1,  1,  1,   1,   0,   // 3
+    -1, -1, -1,  1,   0,   1,   // 4
+     1, -1, -1,  0,   1,   1,   // 5
+     1,  1, -1,  1,   1,   1,   // 6
+    -1,  1, -1,  0.2, 0.2, 0.2  // 7
+  ]);
+  const cubeIdx = new Uint16Array([
+    // front
+    0,1,2,  2,3,0,
+    // back
+    4,5,6,  6,7,4,
+    // top
+    3,2,6,  6,7,3,
+    // bottom
+    4,5,1,  1,0,4,
+    // left
+    4,0,3,  3,7,4,
+    // right
+    1,5,6,  6,2,1
+  ]);
+  const vbo3D = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo3D);
+  gl.bufferData(gl.ARRAY_BUFFER, cubeVerts, gl.STATIC_DRAW);
+
+  const ibo3D = gl.createBuffer();
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo3D);
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, cubeIdx, gl.STATIC_DRAW);
+
+  // --- 2D overlay triangle in pixel space ---
+  const vbo2D = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo2D);
+  const tri2D = new Float32Array([
+    0, 0,
+    canvas.width, 0,
+    canvas.width * 0.55, canvas.height * 0.75
+  ]);
+  gl.bufferData(gl.ARRAY_BUFFER, tri2D, gl.DYNAMIC_DRAW);
+
+  // =========================
+  // Minimal mat4 helpers (column-major)
+  // =========================
+  function perspective(fovy, aspect, near, far) {
+    const f = 1.0 / Math.tan(fovy / 2);
+    const nf = 1 / (near - far);
+    const out = new Float32Array(16);
+    out[0] = f / aspect; out[1] = 0; out[2] = 0;               out[3] = 0;
+    out[4] = 0;           out[5] = f; out[6] = 0;               out[7] = 0;
+    out[8] = 0;           out[9] = 0; out[10] = (far + near) * nf; out[11] = -1;
+    out[12] = 0;          out[13] = 0; out[14] = (2 * far * near) * nf; out[15] = 0;
+    return out;
+  }
+  function multiply(a, b) {
+    const out = new Float32Array(16);
+    const a00=a[0], a01=a[1], a02=a[2], a03=a[3];
+    const a10=a[4], a11=a[5], a12=a[6], a13=a[7];
+    const a20=a[8], a21=a[9], a22=a[10],a23=a[11];
+    const a30=a[12],a31=a[13],a32=a[14],a33=a[15];
+
+    let b0, b1, b2, b3;
+
+    b0=b[0]; b1=b[1]; b2=b[2]; b3=b[3];
+    out[0] = a00*b0 + a10*b1 + a20*b2 + a30*b3;
+    out[1] = a01*b0 + a11*b1 + a21*b2 + a31*b3;
+    out[2] = a02*b0 + a12*b1 + a22*b2 + a32*b3;
+    out[3] = a03*b0 + a13*b1 + a23*b2 + a33*b3;
+
+    b0=b[4]; b1=b[5]; b2=b[6]; b3=b[7];
+    out[4] = a00*b0 + a10*b1 + a20*b2 + a30*b3;
+    out[5] = a01*b0 + a11*b1 + a21*b2 + a31*b3;
+    out[6] = a02*b0 + a12*b1 + a22*b2 + a32*b3;
+    out[7] = a03*b0 + a13*b1 + a23*b2 + a33*b3;
+
+    b0=b[8]; b1=b[9]; b2=b[10]; b3=b[11];
+    out[8]  = a00*b0 + a10*b1 + a20*b2 + a30*b3;
+    out[9]  = a01*b0 + a11*b1 + a21*b2 + a31*b3;
+    out[10] = a02*b0 + a12*b1 + a22*b2 + a32*b3;
+    out[11] = a03*b0 + a13*b1 + a23*b2 + a33*b3;
+
+    b0=b[12]; b1=b[13]; b2=b[14]; b3=b[15];
+    out[12] = a00*b0 + a10*b1 + a20*b2 + a30*b3;
+    out[13] = a01*b0 + a11*b1 + a21*b2 + a31*b3;
+    out[14] = a02*b0 + a12*b1 + a22*b2 + a32*b3;
+    out[15] = a03*b0 + a13*b1 + a23*b2 + a33*b3;
+
+    return out;
+  }
+  function rotationX(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+    return new Float32Array([
+      1, 0, 0, 0,
+      0,  c, s, 0,
+      0, -s, c, 0,
+      0, 0, 0, 1
+    ]);
+  }
+  function rotationY(rad) {
+    const c = Math.cos(rad), s = Math.sin(rad);
+    return new Float32Array([
+       c, 0, -s, 0,
+       0, 1,  0, 0,
+       s, 0,  c, 0,
+       0, 0,  0, 1
+    ]);
+  }
+  function translation(x, y, z) {
+    return new Float32Array([
+      1, 0, 0, 0,
+      0, 1, 0, 0,
+      0, 0, 1, 0,
+      x, y, z, 1
+    ]);
+  }
+
+  // =========================
+  // Render setup
+  // =========================
+  gl.enable(gl.BLEND);
+  gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LESS);
+  gl.disable(gl.CULL_FACE); // keep simple: draw both sides
+
+  function setBackground(transparent) {
+    if (transparent) {
+      gl.clearColor(0, 0, 0, 0); // fully transparent
+    } else {
+      gl.clearColor(1, 1, 1, 1); // white
+    }
+  }
+
+  let rafId = 0;
+  const t0 = performance.now();
+
+  function frame() {
+    rafId = requestAnimationFrame(frame);
+    const t = (performance.now() - t0) / 1000;
+
+    setBackground(document.getElementById('transparent').checked);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    // ----- Pass 1: 3D cube -----
+    gl.useProgram(prog3D);
+
+    // Compute MVP
+    const proj = perspective(45 * Math.PI / 180, canvas.width / canvas.height, 0.1, 100.0);
+    const model =
+      multiply(
+        translation(0, 0, -4.0),
+        multiply(rotationY(t * 0.8), rotationX(t * 0.6))
+      );
+    const mvp = multiply(proj, model);
+    gl.uniformMatrix4fv(u_mvp, false, mvp);
+
+    // Bind cube buffers
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo3D);
+    gl.vertexAttribPointer(a_pos3D, 3, gl.FLOAT, false, 24, 0);
+    gl.enableVertexAttribArray(a_pos3D);
+    gl.vertexAttribPointer(a_col3D, 3, gl.FLOAT, false, 24, 12);
+    gl.enableVertexAttribArray(a_col3D);
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo3D);
+    gl.drawElements(gl.TRIANGLES, cubeIdx.length, gl.UNSIGNED_SHORT, 0);
+
+    // ----- Pass 2: 2D overlay triangle (no depth test) -----
+    gl.disable(gl.DEPTH_TEST);
+    gl.useProgram(prog2D);
+
+    // Update overlay verts in case canvas size changed
+    {
+      const data = new Float32Array([
+        0, 0,
+        canvas.width, 0,
+        canvas.width * (0.5 + 0.05 * Math.sin(t * 0.5)),
+        canvas.height * 0.8
+      ]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vbo2D);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+    }
+    gl.uniform2f(u_res, canvas.width, canvas.height);
+    gl.uniform1f(u_time, t);
+
+    gl.vertexAttribPointer(a_pos2D, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(a_pos2D);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.enable(gl.DEPTH_TEST); // restore for next frame
+  }
+  frame();
+
+  // --- Recording helpers ---
+  let recorder = null;
+  let chunks = [];
+
+  function bestMime() {
+    const candidates = [
+      'video/webm;codecs=vp09',
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=av01',
+      'video/webm;codecs=vp8'
+    ];
+    for (const m of candidates) {
+      if (MediaRecorder.isTypeSupported(m)) {
+        console.log(m);
+        return m
+      };
+    }
+    return 'video/webm';
+  }
+
+  async function startRecording() {
+    const fps = 60;
+    const stream = canvas.captureStream(fps);
+    chunks = [];
+    const mime = bestMime();
+    recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 8_000_000 });
+    recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+    recorder.onstop = () => {
+      const blob = new Blob(chunks, { type: recorder.mimeType });
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement('a'), {
+        href: url,
+        download: document.getElementById('transparent').checked
+          ? 'capture_transparent.webm'
+          : 'capture_white.webm'
+      });
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    };
+    recorder.start();
+  }
+
+  function stopRecording() {
+    if (recorder && recorder.state !== 'inactive') recorder.stop();
+  }
+
+  // UI
+  const $start = document.getElementById('start');
+  const $stop  = document.getElementById('stop');
+  $start.onclick = async () => { $start.disabled = true; $stop.disabled = false; await startRecording(); };
+  $stop.onclick = () => { stopRecording(); $start.disabled = false; $stop.disabled = true; };
+
+})();
+</script>
+</body>
+</html>

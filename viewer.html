@@ -1,0 +1,179 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Transparent Video Checker (WebM/VP9/AV1)</title>
+  <style>
+    :root { --bg:#0b0b0b; --fg:#eaeaea; --muted:#9aa0a6; }
+    html,body { height:100%; margin:0; background:var(--bg); color:var(--fg); font:14px/1.35 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    .wrap { max-width:900px; margin:32px auto; padding:0 16px; display:grid; gap:16px; }
+    .row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
+    input[type="file"] { color:var(--fg); }
+    .badge { padding:4px 8px; border-radius:999px; font-weight:600; }
+    .unknown { background:#444; }
+    .yes { background:#0e7; color:#022; }
+    .no  { background:#e33; }
+    .muted { color:var(--muted); }
+    .stage {
+      position:relative; width:100%; aspect-ratio:16/9; border-radius:12px; overflow:hidden;
+      box-shadow: 0 8px 30px rgba(0,0,0,.35);
+      background:
+        conic-gradient(#bbb 25%, #ddd 0 50%, #bbb 0 75%, #ddd 0) 0 0 / 20px 20px; /* checkerboard */
+    }
+    video {
+      position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:transparent;
+    }
+    canvas { display:none; } /* offscreen for analysis */
+    .small { font-size:12px; }
+    button { padding:8px 12px; background:#1f2937; color:#fff; border:1px solid #334155; border-radius:8px; cursor:pointer; }
+    button:disabled { opacity:.6; cursor:default; }
+    label { display:inline-flex; align-items:center; gap:6px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="row">
+      <input id="file" type="file" accept="video/*" />
+      <button id="check" disabled>Check transparency</button>
+      <label class="small"><input id="live" type="checkbox"> Live scan while playing</label>
+      <span id="result" class="badge unknown">No video loaded</span>
+      <span id="details" class="muted small"></span>
+    </div>
+
+    <div class="stage">
+      <video id="vid" playsinline muted controls></video>
+    </div>
+
+    <p class="small muted">
+      Tips: WebM with VP9/AV1 supports alpha and will appear transparent on the checkerboard. MP4/H.264 does not carry alpha, so it will always be opaque. Safari currently doesn’t render WebM alpha.
+    </p>
+  </div>
+
+  <canvas id="probe"></canvas>
+
+  <script>
+    const $file = document.getElementById('file');
+    const $vid  = document.getElementById('vid');
+    const $check= document.getElementById('check');
+    const $live = document.getElementById('live');
+    const $res  = document.getElementById('result');
+    const $det  = document.getElementById('details');
+    const $cv   = document.getElementById('probe');
+    const ctx   = $cv.getContext('2d', { willReadFrequently: true });
+
+    let liveTimer = null;
+    let objUrl = null;
+
+    function setBadge(state, text) {
+      $res.className = 'badge ' + state;
+      $res.textContent = text;
+    }
+
+    function loadFile(file) {
+      if (!file) return;
+      if (objUrl) URL.revokeObjectURL(objUrl);
+      objUrl = URL.createObjectURL(file);
+      $vid.src = objUrl;
+      $vid.load();
+      $check.disabled = false;
+      setBadge('unknown', 'Loading…');
+      $det.textContent = '';
+    }
+
+    async function checkOnce() {
+      if (!$vid.videoWidth || !$vid.videoHeight) {
+        // try waiting for metadata
+        await $vid.play().catch(()=>{});
+        $vid.pause();
+      }
+      try {
+        const res = detectAlphaFromCurrentFrame($vid);
+        report(res);
+      } catch (err) {
+        console.warn(err);
+        setBadge('unknown', 'Could not analyze (security)');
+        $det.textContent = 'If opened as file:// some browsers block pixel reads. Use a local server (e.g., “python -m http.server”) or load via the file picker.';
+      }
+    }
+
+    function detectAlphaFromCurrentFrame(video) {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      if (!vw || !vh) return { status:'unknown', ratio:0, sampled:0 };
+
+      // Downscale to at most 640px wide for speed
+      const scale = Math.min(1, 640 / vw);
+      const w = Math.max(1, Math.floor(vw * scale));
+      const h = Math.max(1, Math.floor(vh * scale));
+      $cv.width = w; $cv.height = h;
+
+      // Draw current frame
+      ctx.clearRect(0, 0, w, h);
+      ctx.drawImage(video, 0, 0, w, h);
+
+      // Read pixels
+      const { data } = ctx.getImageData(0, 0, w, h);
+
+      // Sample every Nth pixel for speed
+      const stride = 5; // sample 1 of every 5 pixels
+      let alphaCount = 0, total = 0;
+      for (let i = 3; i < data.length; i += 4 * stride) {
+        const a = data[i]; // 0..255
+        total++;
+        if (a < 250) alphaCount++; // treat <250 as "has alpha" (allows compression noise)
+      }
+
+      const ratio = total ? (alphaCount / total) : 0;
+
+      return {
+        status: ratio > 0.002 ? 'yes' : 'no', // >0.2% of sampled pixels show alpha
+        ratio,
+        sampled: total,
+        w, h,
+        time: video.currentTime
+      };
+    }
+
+    function report(res) {
+      if (res.status === 'yes') {
+        setBadge('yes', 'Transparent ✓');
+      } else if (res.status === 'no') {
+        setBadge('no', 'Opaque ✗');
+      } else {
+        setBadge('unknown', 'Unknown');
+      }
+      const pct = (res.ratio * 100).toFixed(3);
+      $det.textContent = `Alpha pixels (sampled): ${pct}%  •  frame ${res.w}×${res.h}  •  t=${res.time?.toFixed?.(2) ?? 0}s`;
+    }
+
+    function startLive() {
+      if (liveTimer) return;
+      liveTimer = setInterval(() => {
+        try { report(detectAlphaFromCurrentFrame($vid)); }
+        catch (e) { /* ignore transient read errors */ }
+      }, 250);
+    }
+    function stopLive() {
+      clearInterval(liveTimer);
+      liveTimer = null;
+    }
+
+    // Events
+    $file.addEventListener('change', e => loadFile(e.target.files[0]));
+    $check.addEventListener('click', checkOnce);
+
+    $vid.addEventListener('loadeddata', checkOnce);
+    $vid.addEventListener('play', () => { if ($live.checked) startLive(); });
+    $vid.addEventListener('pause', stopLive);
+    $live.addEventListener('change', e => { e.target.checked ? startLive() : stopLive(); });
+
+    // Drag & drop (optional)
+    document.addEventListener('dragover', e => { e.preventDefault(); });
+    document.addEventListener('drop', e => {
+      e.preventDefault();
+      const f = [...(e.dataTransfer?.files || [])].find(x => x.type.startsWith('video/'));
+      if (f) { loadFile(f); }
+    });
+  </script>
+</body>
+</html>
+
